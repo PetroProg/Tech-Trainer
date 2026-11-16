@@ -1,10 +1,11 @@
-package worker
+﻿package worker
 
 import (
 	"context"
 	"fmt"
 	"log"
 	"math/rand"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,12 @@ func (w *Worker) Start(ctx context.Context) {
 	log.Printf("[Worker] Background worker started. AI Model: %s (Provider: %s), Check interval: %v, Threshold: < %d, Target pool: %d/category",
 		w.aiClient.GetModelName(), w.cfg.AIProvider, w.cfg.CheckIntervalHours, w.cfg.MinCategoryBuffer, w.cfg.BatchSize)
 
+	// Initial startup check after 2 seconds so empty categories start refilling immediately
+	go func() {
+		time.Sleep(2 * time.Second)
+		w.TriggerManual()
+	}()
+
 	ticker := time.NewTicker(w.cfg.CheckIntervalHours)
 	defer ticker.Stop()
 
@@ -64,7 +71,6 @@ func (w *Worker) TriggerManual() bool {
 	case w.triggerChan <- struct{}{}:
 		return true
 	default:
-		// Job already queued
 		return false
 	}
 }
@@ -98,10 +104,6 @@ func (w *Worker) checkAndGenerate(ctx context.Context, source string) {
 	}
 	w.mu.Unlock()
 
-	// 1. Mandatory retention cleanup:
-	// A question is removed from the database ONLY IF:
-	// - The user has answered it.
-	// - AND at least 1 day has passed after its solution.
 	pruned, err := w.database.PruneExpiredQuestions()
 	if err != nil {
 		log.Printf("[Worker] Error pruning expired questions: %v", err)
@@ -109,14 +111,12 @@ func (w *Worker) checkAndGenerate(ctx context.Context, source string) {
 		log.Printf("[Worker] Pruned %d expired questions (answered > 24 hours ago)", pruned)
 	}
 
-	// 2. Query category counts
 	categories, err := w.database.GetCategories()
 	if err != nil {
 		log.Printf("[Worker] Failed to query categories: %v", err)
 		return
 	}
 
-	// 3. Identify categories where available (unanswered) questions < 15
 	var needRefill []models.Category
 	for _, c := range categories {
 		if c.AvailableQuestions < w.cfg.MinCategoryBuffer {
@@ -124,7 +124,6 @@ func (w *Worker) checkAndGenerate(ctx context.Context, source string) {
 		}
 	}
 
-	// Launch AI generator ONLY when a category has < 15 questions left!
 	if len(needRefill) == 0 {
 		log.Printf("[Worker] All categories have >= %d questions. AI generator will not be launched. (source: %s)",
 			w.cfg.MinCategoryBuffer, source)
@@ -132,7 +131,6 @@ func (w *Worker) checkAndGenerate(ctx context.Context, source string) {
 		return
 	}
 
-	// 4. Verify AI connectivity
 	isOnline := w.aiClient.Ping(ctx)
 	w.updateStatus(isOnline, false, "")
 
@@ -143,52 +141,54 @@ func (w *Worker) checkAndGenerate(ctx context.Context, source string) {
 		return
 	}
 
-	log.Printf("[Worker] AI model %s is online! %d categories have < %d questions. Refilling up to %d questions...",
+	log.Printf("[Worker] AI model %s is online! %d categories have < %d questions. Refilling up to %d questions in round-robin...",
 		w.aiClient.GetModelName(), len(needRefill), w.cfg.MinCategoryBuffer, w.cfg.BatchSize)
 
 	w.updateStatus(true, true, fmt.Sprintf("Refilling pool up to %d questions for %d categories via %s...", w.cfg.BatchSize, len(needRefill), w.aiClient.GetModelName()))
 	w.generateCategoryBatches(ctx, needRefill)
 }
 
-// generateCategoryBatches produces questions to top up categories up to the batch size (50).
+// generateCategoryBatches produces questions in round-robin across categories so all categories fill evenly.
 func (w *Worker) generateCategoryBatches(ctx context.Context, categories []models.Category) {
 	if len(categories) == 0 {
 		w.updateStatus(true, false, "No categories requiring refill")
 		return
 	}
 
-	// Ensure GPU VRAM is completely freed after batch completes or aborts (no-op for Gemini)
 	defer func() {
 		_ = w.aiClient.UnloadModel(context.Background())
 		log.Printf("[Worker] Completed batch session for AI model %s.", w.aiClient.GetModelName())
 	}()
 
-	targetPerCategory := w.cfg.BatchSize // 50 questions target per category
+	targetPerCategory := w.cfg.BatchSize
 	totalGenerated := 0
 	totalSaved := 0
 
-	// Rate limit delay: Gemini free tier limit is 15 RPM (~4s/req).
 	sleepDur := 1 * time.Second
 	if w.cfg.AIProvider == "gemini" {
 		sleepDur = 3 * time.Second
 	}
 
+	// Track current available count per category for round-robin filling
+	currentCounts := make(map[int64]int)
+	maxNeeded := 0
 	for _, cat := range categories {
-		needed := targetPerCategory - cat.AvailableQuestions
-		if needed <= 0 {
-			continue
+		currentCounts[cat.ID] = cat.AvailableQuestions
+		need := targetPerCategory - cat.AvailableQuestions
+		if need > maxNeeded {
+			maxNeeded = need
 		}
-		if needed > targetPerCategory {
-			needed = targetPerCategory
-		}
+	}
 
-		log.Printf("[Worker] Generating %d questions to refill category %s (current available: %d, target: %d)...",
-			needed, cat.Name, cat.AvailableQuestions, targetPerCategory)
-		catSaved := 0
+	for round := 0; round < maxNeeded; round++ {
+		anyNeedInRound := false
 
-		isInfra := cat.Slug == "cisco-networking" || cat.Slug == "docker-and-containers" || cat.Slug == "devops-linux"
+		for _, cat := range categories {
+			if currentCounts[cat.ID] >= targetPerCategory {
+				continue
+			}
+			anyNeedInRound = true
 
-		for i := 0; i < needed; i++ {
 			select {
 			case <-ctx.Done():
 				w.updateStatus(true, false, "Generation canceled (shutdown)")
@@ -196,36 +196,41 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 			default:
 			}
 
-			// Infrastructure categories are strictly 100% Middle level.
-			// Other categories are 70% Middle / 30% Junior.
-			diff := "middle"
-			if !isInfra {
-				if rand.Float64() < 0.3 {
-					diff = "junior"
-				}
+			lowerPrompt := strings.ToLower(cat.PromptInstructions)
+			isInfra := cat.Slug == "cisco-networking" || cat.Slug == "docker-and-containers" || cat.Slug == "devops-linux" || cat.Slug == "sql"
+			isOnlyJunior := cat.Slug == "rust" || cat.Slug == "assembly" || strings.Contains(lowerPrompt, "only junior")
+
+			diff := "junior"
+			if isInfra || strings.Contains(lowerPrompt, "only middle") {
+				diff = "middle"
+			} else if !isOnlyJunior && rand.Float64() < 0.5 {
+				diff = "middle"
 			}
 
-			// Dynamically inject recent question titles as negative context to prevent duplicates and cliches
-			instructions := cat.PromptInstructions
+			// Choose question format: ~65% code_completion (___BLANK___), ~25% code_analysis (output), ~10% multiple_choice
+			roll := rand.Float64()
+			formatDirective := "\n\nЗАДАНИЕ НА ФОРМАТ: Сгенерируй задачу типа \"code_completion\" (вставка блока в код). В поле \"code\" обязательно используй маркер ___BLANK___ на месте ключевой конструкции/команды, а в \"options\" дай 4 коротких варианта кода для вставки."
+			if roll >= 0.65 && roll < 0.90 {
+				formatDirective = "\n\nЗАДАНИЕ НА ФОРМАТ: Сгенерируй задачу типа \"code_analysis\" (предсказание результата/вывода короткого кода 3-7 строк на русском языке)."
+			} else if roll >= 0.90 {
+				formatDirective = "\n\nЗАДАНИЕ НА ФОРМАТ: Сгенерируй задачу типа \"multiple_choice\" (короткий практический вопрос на русском языке с 4 короткими командами или ответами, поле \"code\" пустое)."
+			}
+
+			instructions := cat.PromptInstructions + formatDirective
 			recentTitles, err := w.database.GetRecentQuestionTitles(cat.ID, 8)
 			if err == nil && len(recentTitles) > 0 {
-				instructions += "\n\nCRITICAL DIVERSITY REQUIREMENT: Avoid repeating the following concepts or patterns recently generated in this category:\n"
+				instructions += "\n\nИЗБЕГАЙ ПОВТОРЕНИЯ СЛЕДУЮЩИХ НЕДАВНИХ ВОПРОСОВ В ЭТОЙ КАТЕГОРИИ:\n"
 				for _, t := range recentTitles {
 					instructions += fmt.Sprintf("- %s\n", t)
 				}
 			}
 
-			genCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+			genCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 			dto, err := w.aiClient.GenerateQuestion(genCtx, cat.Name, instructions, diff)
 			cancel()
 
 			if err != nil {
 				log.Printf("[Worker] Error generating question for %s: %v", cat.Name, err)
-				if !w.aiClient.Ping(ctx) {
-					log.Printf("[Worker] AI service %s disconnected mid-batch. Halting.", w.aiClient.GetModelName())
-					w.updateStatus(false, false, fmt.Sprintf("AI service %s disconnected during generation", w.aiClient.GetModelName()))
-					return
-				}
 				time.Sleep(2 * time.Second)
 				continue
 			}
@@ -235,15 +240,20 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 			if err != nil {
 				log.Printf("[Worker] Failed to save question: %v", err)
 			} else if saved {
-				catSaved++
+				currentCounts[cat.ID]++
 				totalSaved++
-				log.Printf("[Worker] [%s %d/%d] Saved question (%s, answers=%d, type=%s)",
-					cat.Name, catSaved, needed, dto.Difficulty, len(dto.CorrectIndices), dto.Type)
+				log.Printf("[Worker] [%s %d/%d] Saved question (diff=%s, type=%s)",
+					cat.Name, currentCounts[cat.ID], targetPerCategory, dto.Difficulty, dto.Type)
+				w.updateStatus(true, true, fmt.Sprintf("Generated %d questions (%s: %d/%d)", totalSaved, cat.Name, currentCounts[cat.ID], targetPerCategory))
 			} else {
 				log.Printf("[Worker] Duplicate question skipped for %s", cat.Name)
 			}
 
 			time.Sleep(sleepDur)
+		}
+
+		if !anyNeedInRound {
+			break
 		}
 	}
 

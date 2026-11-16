@@ -310,7 +310,11 @@ function toggleOption(id: number) {
   if (idx > -1) {
     selectedOptionIds.value.splice(idx, 1)
   } else {
-    selectedOptionIds.value.push(id)
+    if (isCodeCompletion.value || currentQuestion.value?.expected_correct_count === 1) {
+      selectedOptionIds.value = [id]
+    } else {
+      selectedOptionIds.value.push(id)
+    }
   }
 }
 
@@ -630,9 +634,35 @@ const displayLanguage = computed(() => {
     case 'cpp': return 'cpp'
     case 'php': return 'php'
     case 'javascript': return 'javascript'
-    case 'ai-neural-networks': return 'python'
+    case 'rust': return 'rust'
+    case 'assembly': return 'nasm'
+    case 'docker-and-containers': return 'docker'
     default: return 'text'
   }
+})
+
+const isCodeCompletion = computed(() => {
+  if (!currentQuestion.value) return false
+  return currentQuestion.value.type === 'code_completion' || displayCodeSnippet.value.includes('___BLANK___')
+})
+
+const selectedBlankText = computed(() => {
+  if (!currentQuestion.value || selectedOptionIds.value.length === 0) return null
+  const opt = currentQuestion.value.options.find(o => o.id === selectedOptionIds.value[0])
+  return opt ? formatOptionText(opt.option_text) : null
+})
+
+const correctBlankText = computed(() => {
+  if (!currentQuestion.value || !answerResult.value) return null
+  const opt = currentQuestion.value.options.find(o => answerResult.value?.correct_option_ids.includes(o.id))
+  return opt ? formatOptionText(opt.option_text) : null
+})
+
+const blankState = computed<'idle' | 'selected' | 'correct' | 'wrong'>(() => {
+  if (!answerResult.value) {
+    return selectedBlankText.value ? 'selected' : 'idle'
+  }
+  return answerResult.value.is_correct ? 'correct' : 'wrong'
 })
 
 function handleCategoryWheel(e: WheelEvent) {
@@ -861,21 +891,41 @@ function handleCategoryWheel(e: WheelEvent) {
         <CodeBlock 
           v-if="displayCodeSnippet" 
           :code="displayCodeSnippet" 
-          :language="displayLanguage" 
+          :language="displayLanguage"
+          :selected-blank-text="selectedBlankText"
+          :correct-blank-text="correctBlankText"
+          :blank-state="blankState"
         />
 
+        <!-- Helper hint for Fill-in-the-Blank -->
+        <div v-if="isCodeCompletion && !answerResult" class="mt-3 mb-1 flex items-center justify-between text-xs text-sky-400/90">
+          <span class="flex items-center gap-1.5 font-medium">
+            <span>🧩</span> Выберите блок для вставки в код:
+          </span>
+          <button
+            v-if="selectedOptionIds.length > 0"
+            @click="selectedOptionIds = []"
+            class="text-slate-400 hover:text-slate-200 underline text-[11px]"
+          >
+            Сбросить блок
+          </button>
+        </div>
+
         <!-- 4 Option Cards -->
-        <div class="mt-4 space-y-2.5">
+        <div 
+          class="mt-3"
+          :class="isCodeCompletion ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5' : 'space-y-2.5'"
+        >
           <div
             v-for="opt in currentQuestion.options"
             :key="opt.id"
             @click="toggleOption(opt.id)"
-            class="flex items-start gap-3 p-3.5 rounded-xl border transition-all cursor-pointer select-none text-sm"
+            class="flex items-center gap-3 p-3.5 rounded-xl border transition-all cursor-pointer select-none text-sm"
             :class="getOptionClass(opt.id)"
           >
-            <!-- Custom Checkbox Indicator -->
+            <!-- Custom Checkbox / Block Indicator -->
             <div 
-              class="w-5 h-5 rounded-md border flex items-center justify-center shrink-0 mt-0.5 transition-colors"
+              class="w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors"
               :class="selectedOptionIds.includes(opt.id) ? 'bg-sky-500 border-sky-400 text-white' : 'border-slate-700 bg-slate-800/50'"
             >
               <svg v-if="selectedOptionIds.includes(opt.id)" class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
@@ -883,8 +933,8 @@ function handleCategoryWheel(e: WheelEvent) {
               </svg>
             </div>
             <div 
-              class="flex-1 font-normal leading-relaxed whitespace-pre-line"
-              :class="{ 'font-mono text-xs leading-5': hasMultipleLines(opt.option_text) }"
+              class="flex-1 leading-relaxed whitespace-pre-line break-words"
+              :class="(isCodeCompletion || hasMultipleLines(opt.option_text)) ? 'font-mono text-xs sm:text-[13px] font-medium text-sky-100' : 'font-normal'"
             >
               {{ formatOptionText(opt.option_text) }}
             </div>

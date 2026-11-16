@@ -1,7 +1,7 @@
 import type { Category, Question, SubmitAnswerResponse, UserStats, OfflinePack, SyncAnswerItem, OfflineQuestion } from './api'
 
-const DB_NAME = 'TechTrainerDB'
-const DB_VERSION = 1
+const DB_NAME = 'TechTrainerDB_v2'
+const DB_VERSION = 2
 
 interface LocalStatsMeta {
   key: string

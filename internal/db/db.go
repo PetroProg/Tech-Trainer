@@ -729,65 +729,15 @@ func (d *DB) SaveGeneratedQuestion(dto models.GeneratedQuestionDTO, categoryID i
 	}
 	defer tx.Rollback()
 
-	if len(dto.Code) > 0 {
-		lowerQ := strings.ToLower(dto.Question)
-		isWhichCmd := strings.Contains(lowerQ, "which command") ||
-			strings.Contains(lowerQ, "what command") ||
-			strings.Contains(lowerQ, "which of the following command") ||
-			strings.Contains(lowerQ, "which powershell command") ||
-			strings.Contains(lowerQ, "which code snippet") ||
-			strings.Contains(lowerQ, "which snippet")
-
-		isAnalysis := strings.Contains(lowerQ, "output of") ||
-			strings.Contains(lowerQ, "what is the output") ||
-			strings.Contains(lowerQ, "error") ||
-			strings.Contains(lowerQ, "bug")
-
-		// Check if 2 or more options appear in the code snippet
-		optMatchesCount := 0
+	hasBlank := strings.Contains(dto.Code, "___BLANK___")
+	if len(dto.Code) > 0 && !hasBlank && dto.Type != "code_completion" {
+		normCode := strings.Join(strings.Fields(dto.Code), " ")
 		for _, opt := range dto.Options {
-			cleanOpt := strings.TrimSpace(opt)
-			if len(cleanOpt) > 3 && strings.Contains(dto.Code, cleanOpt) {
-				optMatchesCount++
-			}
-		}
-		if optMatchesCount >= 2 {
-			lines := strings.Split(dto.Code, "\n")
-			var keptLines []string
-			for _, l := range lines {
-				trimmedL := strings.TrimSpace(l)
-				isOptLine := false
-				for _, opt := range dto.Options {
-					cleanOpt := strings.TrimSpace(opt)
-					if trimmedL == cleanOpt || (len(cleanOpt) > 5 && strings.Contains(trimmedL, cleanOpt)) {
-						isOptLine = true
-						break
-					}
-				}
-				if !isOptLine {
-					keptLines = append(keptLines, l)
-				}
-			}
-			dto.Code = strings.TrimSpace(strings.Join(keptLines, "\n"))
-			if dto.Code == "" {
-				dto.Language = ""
-			}
-		}
-
-		if len(dto.Code) > 0 {
-			normCode := strings.Join(strings.Fields(dto.Code), " ")
-			for _, opt := range dto.Options {
-				normOpt := strings.Join(strings.Fields(opt), " ")
-				if normCode == normOpt || dto.Code == strings.TrimSpace(opt) {
-					dto.Code = ""
-					dto.Language = ""
-					break
-				}
-			}
-
-			if dto.Code != "" && isWhichCmd && !isAnalysis {
+			normOpt := strings.Join(strings.Fields(opt), " ")
+			if normCode == normOpt || dto.Code == strings.TrimSpace(opt) {
 				dto.Code = ""
 				dto.Language = ""
+				break
 			}
 		}
 	}
@@ -795,7 +745,11 @@ func (d *DB) SaveGeneratedQuestion(dto models.GeneratedQuestionDTO, categoryID i
 	cleanCodeSnippet := strings.TrimSpace(dto.Code)
 	var qType string
 	if cleanCodeSnippet != "" {
-		qType = "code_analysis"
+		if hasBlank || dto.Type == "code_completion" {
+			qType = "code_completion"
+		} else {
+			qType = "code_analysis"
+		}
 	} else {
 		qType = "multiple_choice"
 		dto.Language = ""

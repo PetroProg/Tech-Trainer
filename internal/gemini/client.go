@@ -1,4 +1,4 @@
-package gemini
+﻿package gemini
 
 import (
 	"bytes"
@@ -15,11 +15,12 @@ import (
 )
 
 var (
-	prefixRegex      = regexp.MustCompile(`^(?i)(?:option\s*)?[A-D1-4][\.\)\:\-]\s*`)
-	dummyOptionRegex = regexp.MustCompile(`^(?i)option\s+[a-d0-9]$`)
+	prefixRegex      = regexp.MustCompile(`^(?i)(?:option\s*|вариант\s*)?[A-DА-Г1-4][\.\)\:\-]\s*`)
+	dummyOptionRegex = regexp.MustCompile(`^(?i)(?:option|вариант)\s+[a-dа-г0-9]$`)
 	ciscoCidrRegex   = regexp.MustCompile(`(?i)ip\s+address\s+[0-9\.]+\s*/\d+`)
 	fenceRegex       = regexp.MustCompile("(?s)```([a-zA-Z0-9_\\-#+]*)\\n?(.*?)\\n?```")
-	choiceHintRegex  = regexp.MustCompile(`(?i)\s*\((?:choose|select)\s*(?:one|two|three|four|[1-4])\)\s*`)
+	choiceHintRegex  = regexp.MustCompile(`(?i)\s*\((?:choose|select|выберите)\s*(?:one|two|three|four|один|два|три|[1-4])\)\s*`)
+	altBlankRegex    = regexp.MustCompile(`(?:\{\{\s*BLANK\s*\}\}|\[\s*BLANK\s*\]|<\s*BLANK\s*>|/\*\s*___+\s*\*/|___+)`)
 )
 
 // Client handles communication with Google Gemini Generative Language REST API.
@@ -40,7 +41,6 @@ func NewClient(baseURL, apiKey, modelName string) *Client {
 	if cleanModel == "" {
 		cleanModel = "gemini-3.5-flash-lite"
 	}
-	// Strip "models/" prefix if user configured it with prefix
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
 
 	return &Client{
@@ -58,7 +58,7 @@ func (c *Client) GetModelName() string {
 	return c.modelName
 }
 
-// UnloadModel is a no-op for cloud-hosted Gemini (no local GPU VRAM to free).
+// UnloadModel is a no-op for cloud-hosted Gemini.
 func (c *Client) UnloadModel(ctx context.Context) error {
 	return nil
 }
@@ -127,70 +127,58 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
 		diffLevel = "junior"
 	}
 
-	systemPrompt := `You are a Principal Software Engineer and Technical Certification Examination Architect (Cisco CCIE/CCNP, Linux Foundation, Docker/CNCF CKA, and Senior Language Runtimes).
-Your mission is to formulate exactly 1 high-quality, practical, factually accurate engineering examination challenge.
+	systemPrompt := `Ты — ведущий разработчик и автор интерактивных технических тренажеров по программированию, сетям и инфраструктуре (по аналогии с Duolingo / Mimo для инженеров).
+Твоя задача — сгенерировать ровно 1 практическое, лаконичное и технически безупречное задание в формате JSON.
 
-CORE ARCHITECTURE & DIVERSITY:
-1. Difficulty Handling:
-   - When Target difficulty is "middle": Produce substantive, production-grade challenges. Focus on system internals, protocol states, edge cases, subtle bugs, performance trade-offs, configuration pitfalls, and diagnostic reasoning.
-   - When Target difficulty is "junior": Focus on foundational syntax, core standard library APIs, basic logic, and essential commands. Keep it clean and accessible.
+ГЛАВНЫЕ ПРАВИЛА ЯЗЫКА И СТИЛЯ:
+1. ЯЗЫК:
+   - Поля "question" и "explanation" пиши СТРОГО НА РУССКОМ ЯЗЫКЕ!
+   - Формулировки должны быть короткими, живыми и понятными с первого взгляда (1 короткое предложение в "question").
+   - Все технические термины (slice, goroutine, mutex, ownership, borrow, VLAN, trunk, OSPF, Dockerfile, multi-stage, B-Tree, регистр RAX и т.д.), команды и сам код оставляй в оригинале.
+2. ЗАПРЕТ НА «СТЕНЫ ТЕКСТА»:
+   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ задачи вида «Найдите потенциальные проблемы в коде» с длинными текстовыми абзацами в вариантах ответа!
+   - Каждый вариант в "options" должен быть КОРОТКИМ (от 2 до 75 символов): это либо фрагмент кода/команды для вставки, либо конкретный результат вывода, либо короткий термин/команда.
 
-2. Question Formats (Balanced Mix):
-   - You MUST vary between TWO distinct question formats:
-     A) Pure Conceptual / Theoretical / Architectural ("type": "multiple_choice"):
-        * Deep multiple-choice questions on system behavior, protocol mechanics, architecture, or operational troubleshooting.
-        * For these questions, "code" MUST be empty "" and "language" MUST be "". DO NOT invent fake or unnecessary code snippets!
-     B) Practical Code / Configuration Analysis ("type": "code_analysis"):
-        * The learner inspects a concise, realistic code or configuration snippet (4-12 lines) placed in "code" (e.g. Cisco IOS config, Dockerfile, systemd unit, bash script, language snippet).
+3. ФОРМАТЫ ЗАДАНИЙ (строго следуй запрошенному формату):
+   А) "type": "code_completion" (ВСТАВКА БЛОКА В КОД — основной интерактивный формат):
+      - В поле "code" напиши наглядный фрагмент кода или конфигурации (3–8 строк), в котором РОВНО ОДНО ключевое выражение, инструкция, команда, флаг, метод или регистр заменены на точный маркер: ___BLANK___
+      - В "question" напиши короткое задание на русском: например, "Вставьте пропущенный блок кода, чтобы..." или "Дополните команду, чтобы...".
+      - В "options" помести 4 коротких варианта кода/команды, которые пользователь может вставить на место ___BLANK___.
+      - В "correct_indices" должен быть СТРОГО 1 правильный индекс (например, [0]).
+   Б) "type": "code_analysis" (ЧТО ВЫВЕДЕТ КОД):
+      - В поле "code" помести короткий завершенный фрагмент кода (3–8 строк) без пропусков.
+      - В "question" спроси: "Что выведет этот код при выполнении?" или "Какое значение вернет функция / окажется в регистре?".
+      - В "options" дай 4 конкретных варианта вывода или значения.
+      - В "correct_indices" — строго 1 правильный индекс.
+   В) "type": "multiple_choice" (КОРОТКИЙ ПРАКТИЧЕСКИЙ ВОПРОС):
+      - Поля "code": "" и "language": "" должны быть пустыми.
+      - В "question" задай конкретный практический вопрос (например, "Какая команда..." или "Какой флаг...").
+      - В "options" — 4 коротких варианта (команды или краткие фразы до 80 символов).
 
-3. STRICT ANTI-CLICHE BLACKLIST (CRITICAL):
-   - NEVER generate trivial beginner toy loops (e.g. filtering even/odd numbers, summing array items, doubling numbers, reversing a string, printing 1 to N).
-   - NEVER generate repetitive single-command recall questions (e.g. "Which Docker command lists running containers? -> docker ps", "Which flag maps a port? -> -p", "Which command views interfaces? -> show ip interface brief").
-   - NEVER duplicate identical problem patterns across different programming languages.
-   - For Infrastructure (Cisco, Docker, Linux): test real operational mechanisms (e.g. OSPF adjacency states, STP BPDU guard, 802.1Q subinterfaces, multi-stage build caching, PID 1 zombie reaping, Linux process signals, inodes, iptables chains).
-   - For DevOps & Linux: ONLY use bash, Dockerfile, yaml, systemd unit files, or terminal diagnostics. NEVER generate application source code (Go, Java, C#, C++ SDKs).
+4. ТЕХНИЧЕСКАЯ ТОЧНОСТЬ:
+   - Дважды проверяй математику, фильтрацию, индексы и логику операторов (в Bash && выполняется при успехе 0, а || при ошибке!).
+   - Cisco IOS: маски IPv4 на интерфейсах строго в десятичном виде (255.255.255.0), никогда не используй /CIDR в команде ip address.
+   - DevOps & Linux: только Bash, Linux CLI, systemd, Dockerfile, сети. Никогда не пиши код на Go/Java/C# в категории DevOps.
+   - В "options" НИКОГДА не пиши префиксы ("A. ", "1. ") и не оборачивай варианты в тройные бэктики.
 
-4. Code Snippet Rules & Anti-Spoiler:
-   - NEVER place markdown code blocks (triple backticks) in the "question" field! The "question" field must contain ONLY plain text instructions.
-   - If there is code/config to inspect, place it strictly in the "code" field without markdown fences.
-   - If the question asks "Which command..." or "Which code snippet...", candidate choices belong in the "options" array, NOT in "code".
-   - Code snippets must be syntactically complete. Never truncate or cut off code mid-line.
-   - CONTRACT INTEGRITY: NEVER ask "Which of the following code snippets accomplishes X?" if the options are scalar values, numbers, or boolean results. If testing evaluation or output, phrase the question as "What is the output of the following code snippet?" and place the snippet in "code". If asking which code snippet accomplishes X, each option MUST be an actual code snippet, and any shared variables or context must be fully self-contained.
-
-5. Options Policy:
-   - Exactly 4 completely unique options.
-   - NEVER use placeholder option names like "Option A", "Option B", "Option 1", "Option 2".
-   - NEVER prefix options with letters or numbers ("A. ", "1. ", "Option A:").
-   - NEVER wrap individual options in markdown backticks or code fences .
-   - 1 or 2 correct answers (~75% single-choice with 1 correct, ~25% multi-select with 2 correct).
-   - If exactly 2 options are correct, question text MUST end with " (Choose two)".
-   - If only 1 option is correct, question MUST NOT say "choose two" or "select all".
-
-6. Domain Truth & Anti-Hallucination:
-   - Cisco: IPv4 interface IP assignment strictly requires dotted-decimal masks (e.g. 255.255.255.0). Slash /CIDR notation is invalid on Cisco IOS interfaces. Default gateway on a router is configured via static route (e.g. "ip route 0.0.0.0 0.0.0.0 <next-hop>"), never "ip default-gateway".
-   - Code & Linux: Genuine syntax and standard library behaviors only.
-
-7. Explanation:
-   - Rigorous explanation: why the correct choice(s) work under the hood, and why each distractor is wrong.
-
-STRICT JSON OUTPUT FORMAT (NO EXTRA KEYS):
+СТРОГИЙ ФОРМАТ JSON (БЕЗ ЛИШНИХ КЛЮЧЕЙ):
 {
-  "type": "multiple_choice",
-  "difficulty": "middle",
-  "question": "Question text here... (Choose two if 2 answers are correct)",
-  "code": "",
-  "language": "",
+  "type": "code_completion",
+  "difficulty": "junior",
+  "question": "Вставьте пропущенный блок кода, чтобы...",
+  "code": "fn main() {\n    let mut v = vec![1, 2, 3];\n    v.___BLANK___;\n    println!(\"{:?}\", v);\n}",
+  "language": "rust",
   "options": [
-    "First unique option text",
-    "Second unique option text",
-    "Third unique option text",
-    "Fourth unique option text"
+    "push(4)",
+    "append(4)",
+    "add(4)",
+    "insert(4)"
   ],
   "correct_indices": [0],
-  "explanation": "Detailed explanation..."
+  "explanation": "Краткое и понятное объяснение на русском языке (2-3 предложения): почему правильный блок работает и почему остальные не подходят."
 }`
 
-	userPrompt := fmt.Sprintf("Category: %s\nTopic guidelines: %s\nTarget difficulty: %s\n\nFormulate a high-quality engineering challenge strictly matching the JSON format.",
+	userPrompt := fmt.Sprintf("Категория: %s\nИнструкции темы: %s\nЦелевой уровень сложности: %s\n\nСгенерируй 1 качественное практическое задание строго в формате JSON на русском языке.",
 		categoryName, promptInstructions, diffLevel)
 
 	reqBody := geminiRequest{
@@ -203,7 +191,7 @@ STRICT JSON OUTPUT FORMAT (NO EXTRA KEYS):
 		},
 		GenerationConfig: geminiGenerationConfig{
 			ResponseMimeType: "application/json",
-			Temperature:      0.2,
+			Temperature:      0.35,
 		},
 	}
 
@@ -250,7 +238,6 @@ STRICT JSON OUTPUT FORMAT (NO EXTRA KEYS):
 	rawJSON := geminiResp.Candidates[0].Content.Parts[0].Text
 	rawJSON = strings.TrimSpace(rawJSON)
 
-	// Strip potential markdown code fences from JSON output
 	if strings.HasPrefix(rawJSON, "```") {
 		firstNewline := strings.Index(rawJSON, "\n")
 		if firstNewline != -1 {
@@ -267,10 +254,8 @@ STRICT JSON OUTPUT FORMAT (NO EXTRA KEYS):
 		return nil, fmt.Errorf("failed to unmarshal question JSON: %w (raw: %s)", err, rawJSON)
 	}
 
-	// Overwrite difficulty with target
 	dto.Difficulty = diffLevel
 
-	// Strict Quality and Correctness Validation
 	if err := c.validateAndCleanDTO(&dto, categoryName, promptInstructions); err != nil {
 		return nil, fmt.Errorf("validation error: %w", err)
 	}
@@ -284,7 +269,7 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		return fmt.Errorf("invalid options count: expected 4, got %d", len(dto.Options))
 	}
 
-	// 1. Strip redundant option prefixes ("A. ", "1. ", "Option 1:", etc.) and reject placeholders
+	// 1. Strip redundant option prefixes, strip markdown fences, reject placeholders and overly long essays
 	seen := make(map[string]bool)
 	for i, opt := range dto.Options {
 		trimmed := strings.TrimSpace(opt)
@@ -295,7 +280,6 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		cleaned := prefixRegex.ReplaceAllString(trimmed, "")
 		cleaned = strings.TrimSpace(cleaned)
 
-		// Strip markdown code fences if option was wrapped in ```
 		if strings.HasPrefix(cleaned, "```") {
 			lines := strings.Split(cleaned, "\n")
 			if len(lines) >= 2 && strings.HasPrefix(lines[0], "```") && strings.HasSuffix(lines[len(lines)-1], "```") {
@@ -306,10 +290,14 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		if cleaned == "" || dummyOptionRegex.MatchString(cleaned) {
 			return fmt.Errorf("option %d is empty or placeholder (%q)", i, opt)
 		}
-		if seen[cleaned] {
+		if len([]rune(cleaned)) > 160 {
+			return fmt.Errorf("option %d is too verbose (%d chars), max allowed is 160 chars", i, len([]rune(cleaned)))
+		}
+		normKey := strings.Join(strings.Fields(cleaned), " ")
+		if seen[normKey] {
 			return fmt.Errorf("duplicate option detected: %q", cleaned)
 		}
-		seen[cleaned] = true
+		seen[normKey] = true
 		dto.Options[i] = cleaned
 	}
 
@@ -357,7 +345,7 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		}
 	}
 
-	// 5. Code presence vs question prompt check
+	// 5. Clean code fences and normalize ___BLANK___ markers
 	cleanCode := strings.TrimSpace(dto.Code)
 	if strings.HasPrefix(cleanCode, "```") {
 		lines := strings.Split(cleanCode, "\n")
@@ -365,74 +353,41 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 			cleanCode = strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 		}
 	}
+	if !strings.Contains(cleanCode, "___BLANK___") && altBlankRegex.MatchString(cleanCode) {
+		cleanCode = altBlankRegex.ReplaceAllString(cleanCode, "___BLANK___")
+	}
 	dto.Code = cleanCode
 
-	lowerQ := strings.ToLower(dto.Question)
-	requiresCodePhrases := []string{
-		"following code",
-		"following snippet",
-		"following configuration",
-		"following dockerfile",
-		"following script",
-		"code snippet below",
-		"configuration below",
-		"in the code above",
-		"in the snippet above",
+	hasBlank := strings.Contains(dto.Code, "___BLANK___")
+	if dto.Type == "code_completion" && !hasBlank {
+		return fmt.Errorf("type is code_completion, but code does not contain ___BLANK___ marker")
 	}
-	for _, phrase := range requiresCodePhrases {
-		if strings.Contains(lowerQ, phrase) && dto.Code == "" {
-			isWhichSnippet := strings.Contains(lowerQ, "which code snippet") ||
-				strings.Contains(lowerQ, "which of the following code") ||
-				strings.Contains(lowerQ, "which snippet") ||
-				strings.Contains(lowerQ, "which of the following snippet") ||
-				strings.Contains(lowerQ, "which configuration") ||
-				strings.Contains(lowerQ, "which of the following configuration")
-			if !isWhichSnippet {
-				return fmt.Errorf("question prompt references a snippet (%q), but code field is empty", phrase)
-			}
+	if hasBlank {
+		dto.Type = "code_completion"
+		if len(dto.CorrectIndices) != 1 {
+			return fmt.Errorf("code_completion questions must have exactly 1 correct option, got %d", len(dto.CorrectIndices))
 		}
 	}
 
-	// If question asks for code snippet choice, ensure options contain actual code tokens (not scalar numbers or strings)
-	isSnippetChoiceQ := strings.Contains(lowerQ, "which code snippet") ||
-		strings.Contains(lowerQ, "which of the following code") ||
-		strings.Contains(lowerQ, "which snippet") ||
-		strings.Contains(lowerQ, "which of the following snippet")
 
-	if isSnippetChoiceQ && dto.Code == "" {
-		hasCodeSyntax := false
-		for _, opt := range dto.Options {
-			optLower := strings.ToLower(opt)
-			if strings.ContainsAny(opt, "(){}=><;:") || strings.Contains(opt, "\n") ||
-				strings.Contains(optLower, "def ") || strings.Contains(optLower, "func ") ||
-				strings.Contains(optLower, "var ") || strings.Contains(optLower, "let ") ||
-				strings.Contains(optLower, "const ") || strings.Contains(optLower, "return ") ||
-				strings.Contains(optLower, "import ") || strings.Contains(optLower, "class ") ||
-				strings.Contains(optLower, "echo ") || strings.Contains(optLower, "print") {
-				hasCodeSyntax = true
-				break
-			}
-		}
-		if !hasCodeSyntax {
-			return fmt.Errorf("question asks for code snippets (%q), but options are scalar values without code syntax", dto.Question)
-		}
-	}
-
-	// 6. Syntax completeness and truncation guards for code snippets
+	// 6. Syntax completeness and domain guards for code snippets
 	if len(dto.Code) > 0 {
-		// Balanced parentheses and braces check
-		if strings.Count(dto.Code, "(") > strings.Count(dto.Code, ")") {
-			return fmt.Errorf("code snippet appears truncated: unclosed parenthesis")
-		}
-		if strings.Count(dto.Code, "{") > strings.Count(dto.Code, "}") {
-			return fmt.Errorf("code snippet appears truncated: unclosed curly brace")
+		codeToCheck := dto.Code
+		if hasBlank && len(dto.CorrectIndices) == 1 {
+			codeToCheck = strings.ReplaceAll(dto.Code, "___BLANK___", dto.Options[dto.CorrectIndices[0]])
 		}
 
-		// Check for unclosed string literal on the final line
-		lines := strings.Split(dto.Code, "\n")
+		if strings.Count(codeToCheck, "(") != strings.Count(codeToCheck, ")") {
+			return fmt.Errorf("code snippet has unbalanced parentheses")
+		}
+		if strings.Count(codeToCheck, "{") != strings.Count(codeToCheck, "}") {
+			return fmt.Errorf("code snippet has unbalanced curly braces")
+		}
+
+		lines := strings.Split(codeToCheck, "\n")
 		if len(lines) > 0 {
 			lastLine := strings.TrimSpace(lines[len(lines)-1])
-			if !strings.HasPrefix(lastLine, "//") && !strings.HasPrefix(lastLine, "#") {
+			if !strings.HasPrefix(lastLine, "//") && !strings.HasPrefix(lastLine, "#") && !strings.HasPrefix(lastLine, ";") {
 				quoteCount := 0
 				for j := 0; j < len(lastLine); j++ {
 					if lastLine[j] == 34 && (j == 0 || lastLine[j-1] != 92) {
@@ -445,7 +400,6 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 			}
 		}
 
-		// DevOps & Linux: Strictly ban application programming code (Go, Java, C#, C++ SDKs)
 		isInfra := strings.Contains(strings.ToLower(categoryName), "devops") ||
 			strings.Contains(strings.ToLower(categoryName), "linux") ||
 			strings.Contains(strings.ToLower(categoryName), "docker") ||
@@ -460,109 +414,30 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 			}
 		}
 
-		// Auto-set code_analysis type
-		dto.Type = "code_analysis"
+		if !hasBlank {
+			dto.Type = "code_analysis"
+		}
 	} else {
-		// If code is empty, force multiple_choice type and clear language
 		dto.Type = "multiple_choice"
 		dto.Language = ""
 	}
 
-	// 7. Ensure question text has appropriate (Choose two) hint if 2 correct answers, avoiding duplicate hints
+	// 7. Choice hints cleanup (Russian)
 	dto.Question = strings.TrimSpace(choiceHintRegex.ReplaceAllString(dto.Question, " "))
 	if len(dto.CorrectIndices) == 2 {
-		dto.Question += " (Choose two)"
+		dto.Question += " (Выберите два)"
 	}
 
-	// 8. Explanation / Correct Index consistency check
-	lowerExpl := strings.ToLower(dto.Explanation)
-	for i, opt := range dto.Options {
-		if !correctSet[i] {
-			cleanOpt := strings.TrimSpace(opt)
-			if len(cleanOpt) > 0 {
-				patterns := []string{
-					"correct output is " + strings.ToLower(cleanOpt),
-					"correct answer is " + strings.ToLower(cleanOpt),
-					"correct result is " + strings.ToLower(cleanOpt),
-					"therefore, the correct output is " + strings.ToLower(cleanOpt),
-					"therefore, " + strings.ToLower(cleanOpt) + " is the correct",
-				}
-				for _, pat := range patterns {
-					if strings.Contains(lowerExpl, pat) {
-						return fmt.Errorf("explanation inconsistency: explanation states %q is correct, but index %d is not in correct_indices", cleanOpt, i)
-					}
-				}
-			}
-		}
-	}
-
-	// 9. Anti-spoiler guard: ensure code snippet does not duplicate or leak options
-	if len(dto.Code) > 0 {
-		isWhichCmd := strings.Contains(lowerQ, "which command") ||
-			strings.Contains(lowerQ, "what command") ||
-			strings.Contains(lowerQ, "which of the following command") ||
-			strings.Contains(lowerQ, "which powershell command") ||
-			strings.Contains(lowerQ, "which code snippet") ||
-			strings.Contains(lowerQ, "which snippet") ||
-			strings.Contains(lowerQ, "which of the following code") ||
-			strings.Contains(lowerQ, "which of the following snippets")
-
-		isAnalysisQuestion := strings.Contains(lowerQ, "output of") ||
-			strings.Contains(lowerQ, "what is the output") ||
-			strings.Contains(lowerQ, "error") ||
-			strings.Contains(lowerQ, "bug")
-
-		// Check if 2 or more options appear in code snippet
-		optMatchesCount := 0
+	// 8. Anti-spoiler guard ONLY for non-blank questions
+	if len(dto.Code) > 0 && !hasBlank {
+		normCode := strings.Join(strings.Fields(dto.Code), " ")
 		for _, opt := range dto.Options {
-			cleanOpt := strings.TrimSpace(opt)
-			if len(cleanOpt) > 3 && strings.Contains(dto.Code, cleanOpt) {
-				optMatchesCount++
-			}
-		}
-		if optMatchesCount >= 2 {
-			lines := strings.Split(dto.Code, "\n")
-			var keptLines []string
-			for _, l := range lines {
-				trimmedL := strings.TrimSpace(l)
-				isOptLine := false
-				for _, opt := range dto.Options {
-					cleanOpt := strings.TrimSpace(opt)
-					if trimmedL == cleanOpt || (len(cleanOpt) > 5 && strings.Contains(trimmedL, cleanOpt)) {
-						isOptLine = true
-						break
-					}
-				}
-				if !isOptLine {
-					keptLines = append(keptLines, l)
-				}
-			}
-			dto.Code = strings.TrimSpace(strings.Join(keptLines, "\n"))
-			if dto.Code == "" {
-				dto.Language = ""
-				dto.Type = "multiple_choice"
-			}
-		}
-
-		if len(dto.Code) > 0 {
-			shouldClearSnippet := false
-			normCode := strings.Join(strings.Fields(dto.Code), " ")
-			for _, opt := range dto.Options {
-				normOpt := strings.Join(strings.Fields(opt), " ")
-				if normCode == normOpt || dto.Code == opt {
-					shouldClearSnippet = true
-					break
-				}
-			}
-
-			if !shouldClearSnippet && isWhichCmd && !isAnalysisQuestion {
-				shouldClearSnippet = true
-			}
-
-			if shouldClearSnippet {
+			normOpt := strings.Join(strings.Fields(opt), " ")
+			if normCode == normOpt || dto.Code == opt {
 				dto.Code = ""
 				dto.Language = ""
 				dto.Type = "multiple_choice"
+				break
 			}
 		}
 	}
