@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PetroProg/tech-trainer/internal/gemini"
 	"github.com/PetroProg/tech-trainer/internal/models"
 )
 
@@ -392,6 +393,25 @@ STRICT JSON OUTPUT FORMAT (NO EXTRA KEYS):
 				dto.Language = ""
 				dto.Type = "multiple_choice"
 			}
+		}
+	}
+
+	if strings.Contains(dto.Code, "___BLANK___") {
+		dto.Type = "code_completion"
+		if strings.Count(dto.Code, "___BLANK___") != 1 {
+			return nil, fmt.Errorf("code_completion must contain exactly 1 ___BLANK___ marker")
+		}
+		if len(dto.CorrectIndices) != 1 {
+			return nil, fmt.Errorf("code_completion must have exactly 1 correct option")
+		}
+		if err := gemini.ValidateBlankBoundaries(dto.Code, dto.Options[dto.CorrectIndices[0]]); err != nil {
+			return nil, err
+		}
+	}
+
+	if dto.Type == "code_completion" || dto.Type == "multiple_choice" {
+		if err := gemini.ValidateNoAnswerSpoilerInQuestion(dto.Question, dto.Options, dto.CorrectIndices); err != nil {
+			return nil, err
 		}
 	}
 

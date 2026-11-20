@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -20,41 +21,55 @@ var (
 	ciscoCidrRegex   = regexp.MustCompile(`(?i)ip\s+address\s+[0-9\.]+\s*/\d+`)
 	fenceRegex       = regexp.MustCompile("(?s)```([a-zA-Z0-9_\\-#+]*)\\n?(.*?)\\n?```")
 	choiceHintRegex  = regexp.MustCompile(`(?i)\s*\((?:choose|select|выберите)\s*(?:one|two|three|four|один|два|три|[1-4])\)\s*`)
-	altBlankRegex    = regexp.MustCompile(`(?:\{\{\s*BLANK\s*\}\}|\[\s*BLANK\s*\]|<\s*BLANK\s*>|/\*\s*___+\s*\*/|___+)`)
+	altBlankRegex    = regexp.MustCompile(`(?i)(?:\{\{\s*BLANK\s*\}\}|\[\s*BLANK\s*\]|<\s*BLANK\s*>|/\*\s*___+\s*\*/|___+[a-z0-9_-]*___+|___+)`)
+	identTokenRegex  = regexp.MustCompile(`[a-zA-Z_][a-zA-Z0-9_:-]{2,}`)
+	pureNumberRegex  = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
 )
 
-// Client handles communication with Google Gemini Generative Language REST API.
+// Client handles communication with Google Gemini Generative Language REST API with automatic model fallback.
 type Client struct {
 	baseURL    string
 	apiKey     string
 	modelName  string
+	modelNames []string
 	httpClient *http.Client
 }
 
-// NewClient creates a new Google Gemini API client.
+// NewClient creates a new Google Gemini API client supporting a comma-separated fallback chain of models.
 func NewClient(baseURL, apiKey, modelName string) *Client {
 	cleanBaseURL := strings.TrimRight(baseURL, "/")
 	if cleanBaseURL == "" {
 		cleanBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 	}
-	cleanModel := strings.TrimSpace(modelName)
-	if cleanModel == "" {
-		cleanModel = "gemini-3.5-flash-lite"
+
+	var modelsList []string
+	for _, raw := range strings.Split(modelName, ",") {
+		m := strings.TrimSpace(raw)
+		m = strings.TrimPrefix(m, "models/")
+		if m != "" {
+			modelsList = append(modelsList, m)
+		}
 	}
-	cleanModel = strings.TrimPrefix(cleanModel, "models/")
+	if len(modelsList) == 0 {
+		modelsList = []string{"gemini-3-flash-preview", "gemini-3.5-flash-lite"}
+	}
 
 	return &Client{
-		baseURL:   cleanBaseURL,
-		apiKey:    strings.TrimSpace(apiKey),
-		modelName: cleanModel,
+		baseURL:    cleanBaseURL,
+		apiKey:     strings.TrimSpace(apiKey),
+		modelName:  modelsList[0],
+		modelNames: modelsList,
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
 	}
 }
 
-// GetModelName returns the configured model identifier.
+// GetModelName returns the primary configured model identifier (or cascade summary).
 func (c *Client) GetModelName() string {
+	if len(c.modelNames) > 1 {
+		return strings.Join(c.modelNames, " -> ")
+	}
 	return c.modelName
 }
 
@@ -63,24 +78,27 @@ func (c *Client) UnloadModel(ctx context.Context) error {
 	return nil
 }
 
-// Ping checks if the Gemini API is reachable with the configured API key and model.
+// Ping checks if the Gemini API is reachable with at least one configured model in the fallback chain.
 func (c *Client) Ping(ctx context.Context) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	url := fmt.Sprintf("%s/models/%s?key=%s", c.baseURL, c.modelName, c.apiKey)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
-	if err != nil {
-		return false
+	for _, m := range c.modelNames {
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		url := fmt.Sprintf("%s/models/%s?key=%s", c.baseURL, m, c.apiKey)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := c.httpClient.Do(req)
+		cancel()
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-
-	return resp.StatusCode == http.StatusOK
+	return false
 }
 
 type geminiPart struct {
@@ -142,7 +160,7 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
 3. ФОРМАТЫ ЗАДАНИЙ (строго следуй запрошенному формату):
    А) "type": "code_completion" (ВСТАВКА БЛОКА В КОД — основной интерактивный формат):
       - В поле "code" напиши наглядный фрагмент кода или конфигурации (3–8 строк), в котором РОВНО ОДНО ключевое выражение, инструкция, команда, флаг, метод или регистр заменены на точный маркер: ___BLANK___
-      - В "question" напиши короткое задание на русском: например, "Вставьте пропущенный блок кода, чтобы..." или "Дополните команду, чтобы...".
+      - В "question" напиши короткое задание на русском, описывающее ЦЕЛЬ или РЕЗУЛЬТАТ действия: например, "Вставьте пропущенный блок кода, чтобы..." или "Дополните команду, чтобы...".
       - В "options" помести 4 коротких варианта кода/команды, которые пользователь может вставить на место ___BLANK___.
       - В "correct_indices" должен быть СТРОГО 1 правильный индекс (например, [0]).
    Б) "type": "code_analysis" (ЧТО ВЫВЕДЕТ КОД):
@@ -155,7 +173,23 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
       - В "question" задай конкретный практический вопрос (например, "Какая команда..." или "Какой флаг...").
       - В "options" — 4 коротких варианта (команды или краткие фразы до 80 символов).
 
-4. ТЕХНИЧЕСКАЯ ТОЧНОСТЬ:
+4. КРИТИЧЕСКИЕ ПРАВИЛА ПРОТИВ СПОЙЛЕРОВ И ДУБЛИКАТОВ:
+   - ЗАПРЕТ СПОЙЛЕРОВ В ВОПРОСЕ ("question"):
+     КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО называть в поле "question" саму функцию, метод, ключевое слово, инструкцию, команду или условие, которые являются правильным ответом!
+     * ПЛОХО (спойлер): "Дополните код, чтобы создать указатель с помощью std::make_unique." (когда ответ: "std::make_unique")
+     * ХОРОШО: "Дополните код, чтобы безопасно создать умный указатель с единоличным владением объектом."
+     * ПЛОХО (спойлер): "Дополните запрос, чтобы выбрать неудаленные записи (deleted_at IS NULL)." (когда ответ: "WHERE deleted_at IS NULL")
+     * ХОРОШО: "Дополните SQL-запрос условием фильтрации до группировки, чтобы учитывать только записи с пустым полем deleted_at."
+   - ЗАПРЕТ ДУБЛИРОВАНИЯ ТОКЕНОВ ВОКРУГ ___BLANK___ В ПОЛЕ "code":
+     Перед возвратом JSON мысленно подставь правильный вариант из "options" на место ___BLANK___ в "code". В получившемся коде НЕ ДОЛЖНО быть задвоенных ключевых слов, переменных или аргументов!
+     * ПЛОХО (дубликат в коде): "___BLANK___ SELECT * FROM active_users;" при ответе "SELECT" (дает "SELECT SELECT").
+     * ПЛОХО (дубликат в коде): "evens = [x ___BLANK___ for x in nums]" при ответе "x" (дает "[x x for ...]").
+     * ПЛОХО (дубликат аргумента): "Router(config)# ___BLANK___ 0.0.0.0 192.168.1.1" при ответе "ip route 0.0.0.0 0.0.0.0".
+     * ХОРОШО: Вырезай в ___BLANK___ весь логический токен или блок целиком, не оставляя его части слева или справа от маркера.
+   - ОДНОЗНАЧНОСТЬ ДИСТРАКТОРОВ:
+     Все 3 неправильных варианта в "options" должны быть синтаксически или логически НЕВЕРНЫМИ для данной задачи. Не добавляй в дистракторы альтернативный рабочий синтаксис (например, нельзя ставить одновременно "except KeyError:" и "except KeyError as e:").
+
+5. ТЕХНИЧЕСКАЯ ТОЧНОСТЬ:
    - Дважды проверяй математику, фильтрацию, индексы и логику операторов (в Bash && выполняется при успехе 0, а || при ошибке!).
    - Cisco IOS: маски IPv4 на интерфейсах строго в десятичном виде (255.255.255.0), никогда не используй /CIDR в команде ip address.
    - DevOps & Linux: только Bash, Linux CLI, systemd, Dockerfile, сети. Никогда не пиши код на Go/Java/C# в категории DevOps.
@@ -165,7 +199,7 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
 {
   "type": "code_completion",
   "difficulty": "junior",
-  "question": "Вставьте пропущенный блок кода, чтобы...",
+  "question": "Вставьте пропущенный вызов метода, чтобы добавить число 4 в конец вектора.",
   "code": "fn main() {\n    let mut v = vec![1, 2, 3];\n    v.___BLANK___;\n    println!(\"{:?}\", v);\n}",
   "language": "rust",
   "options": [
@@ -200,26 +234,9 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
 		return nil, fmt.Errorf("failed to marshal gemini request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", c.baseURL, c.modelName, c.apiKey)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonData))
+	bodyBytes, err := c.callWithModelFallback(ctx, jsonData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create gemini request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gemini api call failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read gemini response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gemini api returned status %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, err
 	}
 
 	var geminiResp geminiResponse
@@ -261,6 +278,54 @@ func (c *Client) GenerateQuestion(ctx context.Context, categoryName, promptInstr
 	}
 
 	return &dto, nil
+}
+
+// callWithModelFallback executes the generateContent request across the configured model chain,
+// falling back to the next model on 404, 429, 5xx, or timeout/network errors.
+func (c *Client) callWithModelFallback(ctx context.Context, jsonData []byte) ([]byte, error) {
+	var lastErr error
+	for i, model := range c.modelNames {
+		url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", c.baseURL, model, c.apiKey)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonData))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create gemini request: %w", err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			lastErr = fmt.Errorf("gemini api call (%s) failed: %w", model, err)
+			if i+1 < len(c.modelNames) && ctx.Err() == nil {
+				log.Printf("[Gemini] Model %s network/timeout error (%v), falling back to %s", model, err, c.modelNames[i+1])
+				continue
+			}
+			return nil, lastErr
+		}
+
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("failed to read gemini response body (%s): %w", model, readErr)
+			if i+1 < len(c.modelNames) && ctx.Err() == nil {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			return bodyBytes, nil
+		}
+
+		lastErr = fmt.Errorf("gemini api (%s) returned status %d: %s", model, resp.StatusCode, string(bodyBytes))
+		if (resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode >= 500) && i+1 < len(c.modelNames) && ctx.Err() == nil {
+			log.Printf("[Gemini] Model %s returned HTTP %d, falling back to %s", model, resp.StatusCode, c.modelNames[i+1])
+			continue
+		}
+		return nil, lastErr
+	}
+	return nil, lastErr
 }
 
 // validateAndCleanDTO ensures the generated question meets all correctness, formatting, and safety standards.
@@ -364,8 +429,14 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 	}
 	if hasBlank {
 		dto.Type = "code_completion"
+		if blankCount := strings.Count(dto.Code, "___BLANK___"); blankCount != 1 {
+			return fmt.Errorf("code_completion questions must contain exactly 1 ___BLANK___ marker, got %d", blankCount)
+		}
 		if len(dto.CorrectIndices) != 1 {
 			return fmt.Errorf("code_completion questions must have exactly 1 correct option, got %d", len(dto.CorrectIndices))
+		}
+		if err := ValidateBlankBoundaries(dto.Code, dto.Options[dto.CorrectIndices[0]]); err != nil {
+			return err
 		}
 	}
 
@@ -382,6 +453,9 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		}
 		if strings.Count(codeToCheck, "{") != strings.Count(codeToCheck, "}") {
 			return fmt.Errorf("code snippet has unbalanced curly braces")
+		}
+		if strings.Count(codeToCheck, "[") != strings.Count(codeToCheck, "]") {
+			return fmt.Errorf("code snippet has unbalanced square brackets")
 		}
 
 		lines := strings.Split(codeToCheck, "\n")
@@ -442,5 +516,165 @@ func (c *Client) validateAndCleanDTO(dto *models.GeneratedQuestionDTO, categoryN
 		}
 	}
 
+	// 9. Anti-spoiler guard in question text for code_completion and multiple_choice
+	if dto.Type == "code_completion" || dto.Type == "multiple_choice" {
+		if err := ValidateNoAnswerSpoilerInQuestion(dto.Question, dto.Options, dto.CorrectIndices); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+// ValidateBlankBoundaries ensures that substituting the correct option into ___BLANK___
+// does not duplicate tokens immediately before or after the blank (e.g. "___BLANK___ SELECT" with answer "SELECT").
+func ValidateBlankBoundaries(code, answer string) error {
+	ans := strings.TrimSpace(answer)
+	if ans == "" {
+		return nil
+	}
+
+	for _, line := range strings.Split(code, "\n") {
+		idx := strings.Index(line, "___BLANK___")
+		if idx == -1 {
+			continue
+		}
+
+		beforeRaw := strings.TrimSpace(line[:idx])
+		afterRaw := strings.TrimSpace(line[idx+len("___BLANK___"):])
+
+		beforeTrim := strings.TrimLeft(beforeRaw, "([{")
+		afterTrim := strings.TrimRight(afterRaw, ")]};,")
+
+		lowerAns := strings.ToLower(ans)
+		lowerBefore := strings.ToLower(beforeTrim)
+		lowerAfter := strings.ToLower(afterTrim)
+
+		if lowerBefore != "" && (lowerBefore == lowerAns || strings.HasSuffix(lowerBefore, " "+lowerAns)) {
+			return fmt.Errorf("blank boundary overlap: code before ___BLANK___ already ends with answer %q in line %q", ans, line)
+		}
+		if lowerAfter != "" && (lowerAfter == lowerAns || strings.HasPrefix(lowerAfter, lowerAns+" ")) {
+			return fmt.Errorf("blank boundary overlap: code after ___BLANK___ already starts with answer %q in line %q", ans, line)
+		}
+
+		ansTokens := strings.Fields(lowerAns)
+		beforeTokens := strings.Fields(lowerBefore)
+		afterTokens := strings.Fields(lowerAfter)
+
+		if len(ansTokens) > 0 && len(beforeTokens) > 0 {
+			lastBefore := strings.TrimLeft(beforeTokens[len(beforeTokens)-1], "([{")
+			firstAns := strings.TrimLeft(ansTokens[0], "([{")
+			if lastBefore != "" && lastBefore == firstAns {
+				return fmt.Errorf("blank boundary token overlap before ___BLANK___: token %q duplicated in line %q", firstAns, line)
+			}
+		}
+		if len(ansTokens) > 0 && len(afterTokens) > 0 {
+			lastAns := strings.TrimRight(ansTokens[len(ansTokens)-1], ")]};,")
+			firstAfter := strings.TrimRight(afterTokens[0], ")]};,")
+			if lastAns != "" && lastAns == firstAfter {
+				return fmt.Errorf("blank boundary token overlap after ___BLANK___: token %q duplicated in line %q", lastAns, line)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateNoAnswerSpoilerInQuestion ensures the question prompt does not literally contain
+// the correct answer or a unique distinguishing identifier/keyword of the correct answer.
+func ValidateNoAnswerSpoilerInQuestion(question string, options []string, correctIndices []int) error {
+	if len(correctIndices) != 1 {
+		return nil
+	}
+	correctIdx := correctIndices[0]
+	if correctIdx < 0 || correctIdx >= len(options) {
+		return nil
+	}
+
+	ans := strings.TrimSpace(options[correctIdx])
+	if len([]rune(ans)) < 2 || pureNumberRegex.MatchString(ans) {
+		return nil
+	}
+
+	// 1. Check if full answer text appears verbatim inside question text at token boundaries
+	if containsTokenCaseInsensitive(question, ans) {
+		return fmt.Errorf("answer spoiler in question text: correct option %q is mentioned verbatim in question %q", ans, question)
+	}
+
+	// 2. Check distinguishing tokens (>= 3 chars) that appear ONLY in the correct option (0 wrong options)
+	var wrongOpts []string
+	for i, opt := range options {
+		if i != correctIdx {
+			wrongOpts = append(wrongOpts, strings.ToLower(strings.TrimSpace(opt)))
+		}
+	}
+
+	tokens := identTokenRegex.FindAllString(ans, -1)
+	for _, tok := range tokens {
+		lowerTok := strings.ToLower(tok)
+		if isGenericNonSpoilerToken(lowerTok) {
+			continue
+		}
+		wrongHits := 0
+		for _, w := range wrongOpts {
+			if strings.Contains(w, lowerTok) {
+				wrongHits++
+			}
+		}
+		if wrongHits == 0 && containsTokenCaseInsensitive(question, tok) {
+			return fmt.Errorf("answer spoiler in question text: distinguishing token %q of answer %q is leaked in question %q", tok, ans, question)
+		}
+	}
+
+	return nil
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == ':' || b == '-'
+}
+
+func containsTokenCaseInsensitive(text, token string) bool {
+	lowerText := strings.ToLower(text)
+	lowerTok := strings.ToLower(strings.TrimSpace(token))
+	if lowerTok == "" || len(lowerTok) > len(lowerText) {
+		return false
+	}
+
+	firstIsIdent := isASCIIIdentByte(lowerTok[0])
+	lastIsIdent := isASCIIIdentByte(lowerTok[len(lowerTok)-1])
+
+	startOffset := 0
+	for startOffset <= len(lowerText)-len(lowerTok) {
+		rel := strings.Index(lowerText[startOffset:], lowerTok)
+		if rel == -1 {
+			return false
+		}
+		pos := startOffset + rel
+		end := pos + len(lowerTok)
+
+		leftOK := true
+		if pos > 0 && firstIsIdent && isASCIIIdentByte(lowerText[pos-1]) {
+			leftOK = false
+		}
+		rightOK := true
+		if end < len(lowerText) && lastIsIdent && isASCIIIdentByte(lowerText[end]) {
+			rightOK = false
+		}
+
+		if leftOK && rightOK {
+			return true
+		}
+		startOffset = pos + 1
+	}
+	return false
+}
+
+func isGenericNonSpoilerToken(lowerTok string) bool {
+	switch lowerTok {
+	case "true", "false", "null", "none", "nil", "void", "int", "str", "string", "bool",
+		"main", "name", "user", "users", "data", "item", "items", "list", "text", "file",
+		"err", "error", "val", "value", "key", "res", "result", "num", "arr", "obj":
+		return true
+	default:
+		return false
+	}
 }

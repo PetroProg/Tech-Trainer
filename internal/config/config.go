@@ -76,7 +76,7 @@ func Load() *Config {
 		DBPath:             getEnv("DB_PATH", "data/trainer.db"),
 		AIProvider:         strings.ToLower(getEnv("AI_PROVIDER", "gemini")),
 		GeminiAPIKey:       getEnv("GEMINI_API_KEY", ""),
-		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-3-flash-preview,gemini-3.5-flash-lite"),
 		GeminiBaseURL:      getEnv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
 		OllamaURL:          getEnv("OLLAMA_URL", "http://100.114.251.81:11434"),
 		OllamaModel:        getEnv("OLLAMA_MODEL", "qwen2.5:7b"),

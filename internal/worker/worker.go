@@ -166,7 +166,7 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 
 	sleepDur := 1 * time.Second
 	if w.cfg.AIProvider == "gemini" {
-		sleepDur = 3 * time.Second
+		sleepDur = 4500 * time.Millisecond
 	}
 
 	// Track current available count per category for round-robin filling
@@ -225,12 +225,25 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 				}
 			}
 
-			genCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			dto, err := w.aiClient.GenerateQuestion(genCtx, cat.Name, instructions, diff)
-			cancel()
+			var dto *models.GeneratedQuestionDTO
+			var genErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				genCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+				dto, genErr = w.aiClient.GenerateQuestion(genCtx, cat.Name, instructions, diff)
+				cancel()
+				if genErr == nil {
+					break
+				}
+				if attempt == 0 && strings.Contains(genErr.Error(), "validation error:") {
+					log.Printf("[Worker] Validation rejected question for %s (%v), retrying immediately...", cat.Name, genErr)
+					time.Sleep(1500 * time.Millisecond)
+					continue
+				}
+				break
+			}
 
-			if err != nil {
-				log.Printf("[Worker] Error generating question for %s: %v", cat.Name, err)
+			if genErr != nil {
+				log.Printf("[Worker] Error generating question for %s: %v", cat.Name, genErr)
 				time.Sleep(2 * time.Second)
 				continue
 			}
