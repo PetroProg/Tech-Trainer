@@ -124,7 +124,7 @@ type CategoryStat struct {
 	AccuracyPercent float64 `json:"accuracy_percent"`
 }
 
-// GeneratedQuestionDTO is the structured payload expected from Ollama.
+// GeneratedQuestionDTO is the structured payload expected from Gemini.
 type GeneratedQuestionDTO struct {
 	Type           string   `json:"type"`
 	Difficulty     string   `json:"difficulty"`
@@ -136,8 +136,8 @@ type GeneratedQuestionDTO struct {
 	Explanation    string   `json:"explanation"`
 }
 
-// OllamaStatus represents the current state of the Ollama inference engine.
-type OllamaStatus struct {
+// WorkerStatus represents the current state of the AI generation worker.
+type WorkerStatus struct {
 	IsOnline   bool      `json:"is_online"`
 	ModelName  string    `json:"model_name"`
 	LastCheck  time.Time `json:"last_check"`

@@ -22,7 +22,7 @@ type Worker struct {
 	aiClient    ai.AIClient
 	triggerChan chan struct{}
 	mu          sync.RWMutex
-	status      models.OllamaStatus
+	status      models.WorkerStatus
 }
 
 // NewWorker initializes a new background worker instance.
@@ -32,7 +32,7 @@ func NewWorker(cfg *config.Config, database *db.DB, aiClient ai.AIClient) *Worke
 		database:    database,
 		aiClient:    aiClient,
 		triggerChan: make(chan struct{}, 1),
-		status: models.OllamaStatus{
+		status: models.WorkerStatus{
 			ModelName: aiClient.GetModelName(),
 		},
 	}
@@ -40,8 +40,8 @@ func NewWorker(cfg *config.Config, database *db.DB, aiClient ai.AIClient) *Worke
 
 // Start begins the background check loop and scheduled tickers.
 func (w *Worker) Start(ctx context.Context) {
-	log.Printf("[Worker] Background worker started. AI Model: %s (Provider: %s), Check interval: %v, Threshold: < %d, Target pool: %d/category",
-		w.aiClient.GetModelName(), w.cfg.AIProvider, w.cfg.CheckIntervalHours, w.cfg.MinCategoryBuffer, w.cfg.BatchSize)
+	log.Printf("[Worker] Background worker started. AI Model: %s (Provider: gemini), Check interval: %v, Threshold: < %d, Target pool: %d/category",
+		w.aiClient.GetModelName(), w.cfg.CheckIntervalHours, w.cfg.MinCategoryBuffer, w.cfg.BatchSize)
 
 	// Initial startup check after 2 seconds so empty categories start refilling immediately
 	go func() {
@@ -76,7 +76,7 @@ func (w *Worker) TriggerManual() bool {
 }
 
 // GetStatus returns the current thread-safe worker status snapshot.
-func (w *Worker) GetStatus() models.OllamaStatus {
+func (w *Worker) GetStatus() models.WorkerStatus {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.status
@@ -164,10 +164,7 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 	totalGenerated := 0
 	totalSaved := 0
 
-	sleepDur := 1 * time.Second
-	if w.cfg.AIProvider == "gemini" {
-		sleepDur = 4500 * time.Millisecond
-	}
+	sleepDur := 4500 * time.Millisecond
 
 	// Track current available count per category for round-robin filling
 	currentCounts := make(map[int64]int)

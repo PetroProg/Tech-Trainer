@@ -1194,7 +1194,7 @@ function handleCategoryWheel(e: WheelEvent) {
                 class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500 leading-relaxed font-mono"
               ></textarea>
               <p class="text-[11px] text-slate-500 mt-1">
-                Updated instructions will guide Ollama when generating future questions for this category.
+                Updated instructions will guide Gemini when generating future questions for this category.
               </p>
             </div>
 

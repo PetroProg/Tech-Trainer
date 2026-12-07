@@ -11,12 +11,9 @@ import (
 type Config struct {
 	Port               string
 	DBPath             string
-	AIProvider         string
 	GeminiAPIKey       string
 	GeminiModel        string
 	GeminiBaseURL      string
-	OllamaURL          string
-	OllamaModel        string
 	CheckIntervalHours time.Duration
 	MinCategoryBuffer  int
 	BatchSize          int
@@ -74,12 +71,9 @@ func Load() *Config {
 	return &Config{
 		Port:               getEnv("PORT", "8080"),
 		DBPath:             getEnv("DB_PATH", "data/trainer.db"),
-		AIProvider:         strings.ToLower(getEnv("AI_PROVIDER", "gemini")),
 		GeminiAPIKey:       getEnv("GEMINI_API_KEY", ""),
 		GeminiModel:        getEnv("GEMINI_MODEL", "gemini-3-flash-preview,gemini-3.5-flash-lite"),
 		GeminiBaseURL:      getEnv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
-		OllamaURL:          getEnv("OLLAMA_URL", "http://100.114.251.81:11434"),
-		OllamaModel:        getEnv("OLLAMA_MODEL", "qwen2.5:7b"),
 		CheckIntervalHours: time.Duration(hours) * time.Hour,
 		MinCategoryBuffer:  getEnvInt("MIN_CATEGORY_BUFFER", 15),
 		BatchSize:          getEnvInt("BATCH_SIZE", 50),

@@ -120,7 +120,7 @@ const highlightedHtml = computed(() => {
       slotHtml = `<span class="inline-flex flex-wrap items-center gap-1.5 mx-0.5 align-middle">${wrongPart}${rightPart}</span>`
     }
 
-    html = html.replace(/___BLANK___/g, slotHtml)
+    html = html.replace(/___BLANK___/g, () => slotHtml)
   }
 
   return html

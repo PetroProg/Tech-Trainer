@@ -296,7 +296,7 @@ func (a *API) ResetStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"message": "User statistics and progress have been reset."})
 }
 
-// GetWorkerStatus returns the current Ollama and background worker state.
+// GetWorkerStatus returns the current AI background worker state.
 func (a *API) GetWorkerStatus(w http.ResponseWriter, r *http.Request) {
 	status := a.worker.GetStatus()
 	writeJSON(w, http.StatusOK, status)
@@ -306,7 +306,7 @@ func (a *API) GetWorkerStatus(w http.ResponseWriter, r *http.Request) {
 func (a *API) TriggerWorker(w http.ResponseWriter, r *http.Request) {
 	triggered := a.worker.TriggerManual()
 	if triggered {
-		writeJSON(w, http.StatusOK, map[string]string{"message": "Check triggered. If any category has < 15 questions, Ollama will generate 50 questions."})
+		writeJSON(w, http.StatusOK, map[string]string{"message": "Check triggered. If any category has < 15 questions, Gemini will generate questions."})
 	} else {
 		writeJSON(w, http.StatusConflict, map[string]string{"message": "Worker is currently running or a check is already queued."})
 	}

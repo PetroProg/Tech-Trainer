@@ -2,7 +2,7 @@
 
 A high-performance, lightweight personal web application and PWA (Progressive Web App) designed for software engineers and systems developers. It delivers interactive coding quizzes, bite-sized engineering questions, code analysis challenges, and in-depth AI explanations generated on-demand by a local neural network.
 
-Engineered specifically for ultra-low resource server environments (e.g., Intel Celeron N3060, **< 15 MB RAM** consumption in production) paired with an on-demand GPU worker running **Ollama** (`qwen2.5:7b` on NVIDIA RTX 3060 via Tailscale).
+Engineered specifically for ultra-low resource server environments (e.g., Intel Celeron N3060, **< 15 MB RAM** consumption in production) powered by the **Google Gemini API** cascade (`gemini-3-flash-preview`, `gemini-3.5-flash-lite`).
 
 ---
 
@@ -42,8 +42,8 @@ Engineered specifically for ultra-low resource server environments (e.g., Intel 
 │   │   └── db.go            # SQLite initialization, schema, and queries
 │   ├── models/
 │   │   └── models.go        # Data structures and DTOs
-│   ├── ollama/
-│   │   └── client.go        # Ollama HTTP API client
+│   ├── gemini/
+│   │   └── client.go        # Gemini HTTP API client
 │   └── worker/
 │       └── worker.go        # Periodic & threshold-based generator engine
 ├── frontend/
@@ -78,8 +78,8 @@ Create or review `.env`:
 ```env
 PORT=8080
 DB_PATH=/data/trainer.db
-OLLAMA_URL=http://100.114.251.81:11434
-OLLAMA_MODEL=qwen2.5:7b
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-3-flash-preview,gemini-3.5-flash-lite
 CHECK_INTERVAL_HOURS=4
 MIN_CATEGORY_BUFFER=15
 BATCH_SIZE=50

@@ -17,7 +17,6 @@ import (
 	"github.com/PetroProg/tech-trainer/internal/config"
 	"github.com/PetroProg/tech-trainer/internal/db"
 	"github.com/PetroProg/tech-trainer/internal/gemini"
-	"github.com/PetroProg/tech-trainer/internal/ollama"
 	"github.com/PetroProg/tech-trainer/internal/worker"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -35,14 +34,8 @@ func main() {
 	defer database.Close()
 	log.Printf("[Main] Database opened at %s", cfg.DBPath)
 
-	var aiClient ai.AIClient
-	if cfg.AIProvider == "ollama" {
-		log.Printf("[Main] Initializing Ollama provider at %s (model: %s)", cfg.OllamaURL, cfg.OllamaModel)
-		aiClient = ollama.NewClient(cfg.OllamaURL, cfg.OllamaModel)
-	} else {
-		log.Printf("[Main] Initializing Google Gemini provider (model: %s)", cfg.GeminiModel)
-		aiClient = gemini.NewClient(cfg.GeminiBaseURL, cfg.GeminiAPIKey, cfg.GeminiModel)
-	}
+	log.Printf("[Main] Initializing Google Gemini provider (model: %s)", cfg.GeminiModel)
+	var aiClient ai.AIClient = gemini.NewClient(cfg.GeminiBaseURL, cfg.GeminiAPIKey, cfg.GeminiModel)
 
 	bgWorker := worker.NewWorker(cfg, database, aiClient)
 
