@@ -29,10 +29,14 @@ FROM alpine:3.20
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /data /app/frontend/dist
+    && addgroup -g 1000 -S appgroup \
+    && adduser -u 1000 -S -G appgroup appuser \
+    && mkdir -p /data /app/frontend/dist \
+    && chown -R appuser:appgroup /data /app
 
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 COPY --from=backend-builder /app/tech-trainer /app/tech-trainer
+RUN chown -R appuser:appgroup /app
 
 ENV PORT=8080 \
     DB_PATH=/data/trainer.db \
@@ -48,5 +52,7 @@ ENV PORT=8080 \
 
 EXPOSE 8080
 VOLUME ["/data"]
+
+USER appuser
 
 CMD ["/app/tech-trainer"]
