@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"math"
+	"math/rand/v2"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,20 @@ import (
 	"github.com/PetroProg/tech-trainer/internal/models"
 	_ "modernc.org/sqlite"
 )
+
+
+// shuffleOptions randomly permutes options in-place and updates their OrderIndex.
+func shuffleOptions(opts []models.Option) {
+	if len(opts) <= 1 {
+		return
+	}
+	rand.Shuffle(len(opts), func(i, j int) {
+		opts[i], opts[j] = opts[j], opts[i]
+	})
+	for i := range opts {
+		opts[i].OrderIndex = i
+	}
+}
 
 // DB manages SQLite database connections and operations.
 type DB struct {
@@ -449,6 +464,7 @@ func (d *DB) GetRandomQuestion(categorySlug, difficulty string) (*models.Questio
 		}
 	}
 	optRows.Close()
+	shuffleOptions(q.Options)
 
 	return &q, nil
 }
@@ -663,6 +679,10 @@ func (d *DB) GetPrefetchQuestions(categorySlug, difficulty string, count int, ex
 		optRows.Close()
 	}
 
+	for i := range questions {
+		shuffleOptions(questions[i].Options)
+	}
+
 	return questions, nil
 }
 
@@ -779,7 +799,9 @@ func (d *DB) SaveGeneratedQuestion(dto models.GeneratedQuestionDTO, categoryID i
 	}
 
 	prefixRegex := regexp.MustCompile(`^(?i)(?:option\s*)?[A-D1-4][\.\)\:\-]\s*`)
-	for i, optText := range dto.Options {
+	perm := rand.Perm(len(dto.Options))
+	for orderIdx, origIdx := range perm {
+		optText := dto.Options[origIdx]
 		cleanOpt := prefixRegex.ReplaceAllString(strings.TrimSpace(optText), "")
 		if strings.HasPrefix(cleanOpt, "```") {
 			lines := strings.Split(cleanOpt, "\n")
@@ -788,13 +810,13 @@ func (d *DB) SaveGeneratedQuestion(dto models.GeneratedQuestionDTO, categoryID i
 			}
 		}
 		isCorrect := 0
-		if correctSet[i] {
+		if correctSet[origIdx] {
 			isCorrect = 1
 		}
 		_, err := tx.Exec(`
 			INSERT INTO options (question_id, option_text, is_correct, order_idx)
 			VALUES (?, ?, ?, ?)
-		`, qID, cleanOpt, isCorrect, i)
+		`, qID, cleanOpt, isCorrect, orderIdx)
 		if err != nil {
 			return false, err
 		}

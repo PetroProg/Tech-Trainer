@@ -241,10 +241,10 @@ export async function getOfflineQuestions(
       const selected = [...shuffledUnsolved, ...shuffledSolved].slice(0, count)
 
       const result: OfflineQuestion[] = selected.map(chosen => {
-        const sanitizedOptions = Array.isArray(chosen.options) ? chosen.options.map(opt => ({
+        const sanitizedOptions = Array.isArray(chosen.options) ? shuffle(chosen.options).map((opt, idx) => ({
           id: opt.id,
           option_text: opt.option_text,
-          order_idx: opt.order_idx,
+          order_idx: idx,
           is_correct: false
         })) : []
 
