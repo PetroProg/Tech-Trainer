@@ -214,9 +214,9 @@ func (w *Worker) generateCategoryBatches(ctx context.Context, categories []model
 			}
 
 			instructions := cat.PromptInstructions + formatDirective
-			recentTitles, err := w.database.GetRecentQuestionTitles(cat.ID, 8)
+			recentTitles, err := w.database.GetRecentQuestionTitles(cat.ID, 25)
 			if err == nil && len(recentTitles) > 0 {
-				instructions += "\n\nИЗБЕГАЙ ПОВТОРЕНИЯ СЛЕДУЮЩИХ НЕДАВНИХ ВОПРОСОВ В ЭТОЙ КАТЕГОРИИ:\n"
+				instructions += "\n\nИЗБЕГАЙ ПОВТОРЕНИЯ СЮЖЕТОВ, КОМАНД И КОНСТРУКЦИЙ ИЗ УЖЕ СУЩЕСТВУЮЩИХ ВОПРОСОВ ЭТОЙ КАТЕГОРИИ (выбери ДРУГУЮ подтему из инструкций):\n"
 				for _, t := range recentTitles {
 					instructions += fmt.Sprintf("- %s\n", t)
 				}

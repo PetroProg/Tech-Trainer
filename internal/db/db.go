@@ -470,19 +470,28 @@ func (d *DB) GetRandomQuestion(categorySlug, difficulty string) (*models.Questio
 }
 
 // GetRecentQuestionTitles returns the most recent question texts for a category to prevent repetition.
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
 func (d *DB) GetRecentQuestionTitles(categoryID int64, limit int) ([]string, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	if limit <= 0 {
-		limit = 6
+		limit = 20
 	}
 
 	rows, err := d.conn.Query(`
-		SELECT question_text
-		FROM questions
-		WHERE category_id = ?
-		ORDER BY id DESC
+		SELECT q.question_text, q.code_snippet,
+		       COALESCE((SELECT o.option_text FROM options o WHERE o.question_id = q.id AND o.is_correct = 1 LIMIT 1), '')
+		FROM questions q
+		WHERE q.category_id = ?
+		ORDER BY q.id DESC
 		LIMIT ?
 	`, categoryID, limit)
 	if err != nil {
@@ -492,13 +501,21 @@ func (d *DB) GetRecentQuestionTitles(categoryID int64, limit int) ([]string, err
 
 	var titles []string
 	for rows.Next() {
-		var text string
-		if err := rows.Scan(&text); err == nil && text != "" {
-			trimmed := strings.TrimSpace(text)
-			if len(trimmed) > 120 {
-				trimmed = trimmed[:120] + "..."
+		var text, code, answer string
+		if err := rows.Scan(&text, &code, &answer); err == nil && text != "" {
+			trimmedQ := truncateRunes(strings.TrimSpace(text), 90)
+			compactCode := strings.Join(strings.Fields(code), " ")
+			trimmedAns := truncateRunes(strings.TrimSpace(answer), 50)
+
+			var entry string
+			if compactCode != "" {
+				entry = fmt.Sprintf("%s [код: %s | ответ: %s]", trimmedQ, truncateRunes(compactCode, 80), trimmedAns)
+			} else if trimmedAns != "" {
+				entry = fmt.Sprintf("%s [ответ: %s]", trimmedQ, trimmedAns)
+			} else {
+				entry = trimmedQ
 			}
-			titles = append(titles, trimmed)
+			titles = append(titles, entry)
 		}
 	}
 	return titles, nil
@@ -687,6 +704,126 @@ func (d *DB) GetPrefetchQuestions(categorySlug, difficulty string, count int, ex
 }
 
 // CalculateHash creates a SHA-256 digest of normalized question text and code snippet.
+
+var (
+	doubleQuotedLiteralRe = regexp.MustCompile(`"[^"]*"`)
+	singleQuotedLiteralRe = regexp.MustCompile(`'[^']*'`)
+)
+
+func normalizeCodeForSimilarity(code string) string {
+	s := doubleQuotedLiteralRe.ReplaceAllString(code, `""`)
+	s = singleQuotedLiteralRe.ReplaceAllString(s, `''`)
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func normalizeTextForSimilarity(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+}
+
+// diceSimilarity computes the Sørensen-Dice coefficient over character bigrams (UTF-8 safe).
+func diceSimilarity(a, b string) float64 {
+	if a == b {
+		if a == "" {
+			return 0
+		}
+		return 1.0
+	}
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) < 2 || len(rb) < 2 {
+		return 0
+	}
+	bigramsA := make(map[string]int, len(ra)-1)
+	for i := 0; i < len(ra)-1; i++ {
+		bg := string(ra[i : i+2])
+		bigramsA[bg]++
+	}
+	inter := 0
+	for i := 0; i < len(rb)-1; i++ {
+		bg := string(rb[i : i+2])
+		if bigramsA[bg] > 0 {
+			inter++
+			bigramsA[bg]--
+		}
+	}
+	return float64(2*inter) / float64((len(ra)-1)+(len(rb)-1))
+}
+
+func isNearDuplicatePair(newType, newQ, newCode, newAns, exType, exQ, exCode, exAns string) bool {
+	newFilled := newCode
+	if strings.Contains(newFilled, "___BLANK___") {
+		newFilled = strings.ReplaceAll(newFilled, "___BLANK___", newAns)
+	}
+	exFilled := exCode
+	if strings.Contains(exFilled, "___BLANK___") {
+		exFilled = strings.ReplaceAll(exFilled, "___BLANK___", exAns)
+	}
+
+	nc := normalizeCodeForSimilarity(newFilled)
+	ec := normalizeCodeForSimilarity(exFilled)
+	nt := normalizeTextForSimilarity(newQ)
+	et := normalizeTextForSimilarity(exQ)
+	na := normalizeTextForSimilarity(newAns)
+	ea := normalizeTextForSimilarity(exAns)
+
+	if nc != "" && nc == ec {
+		return true
+	}
+
+	simC := 0.0
+	if nc != "" && ec != "" {
+		simC = diceSimilarity(nc, ec)
+	}
+	simT := diceSimilarity(nt, et)
+
+	if len([]rune(nc)) >= 12 && len([]rune(ec)) >= 12 {
+		if newType == "code_analysis" && exType == "code_analysis" && simC >= 0.78 {
+			return true
+		}
+		if na != "" && na == ea && simC >= 0.60 {
+			return true
+		}
+		if simC >= 0.90 {
+			return true
+		}
+	}
+
+	if simT >= 0.70 && na != "" && na == ea {
+		if (nc == "" && ec == "") || simC >= 0.45 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (d *DB) hasNearDuplicateLocked(categoryID int64, newType, newQ, newCode, newAns string) (bool, error) {
+	rows, err := d.conn.Query(`
+		SELECT q.type, q.question_text, q.code_snippet,
+		       COALESCE((SELECT o.option_text FROM options o WHERE o.question_id = q.id AND o.is_correct = 1 LIMIT 1), '')
+		FROM questions q
+		WHERE q.category_id = ?
+		ORDER BY q.id DESC
+		LIMIT 100
+	`, categoryID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var exType, exQ, exCode, exAns string
+		if err := rows.Scan(&exType, &exQ, &exCode, &exAns); err != nil {
+			continue
+		}
+		if isNearDuplicatePair(newType, newQ, newCode, newAns, exType, exQ, exCode, exAns) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func CalculateHash(questionText, codeSnippet string) string {
 	normalQuestion := strings.ToLower(strings.TrimSpace(questionText))
 	normalCode := strings.TrimSpace(codeSnippet)
@@ -740,6 +877,18 @@ func (d *DB) SaveGeneratedQuestion(dto models.GeneratedQuestionDTO, categoryID i
 	err := d.conn.QueryRow("SELECT id FROM questions WHERE hash = ?", hash).Scan(&existsID)
 	if err == nil {
 		// Duplicate question already exists
+		return false, nil
+	}
+
+	// Near-duplicate check against existing questions in the same category
+	var newCorrectAns string
+	if len(dto.CorrectIndices) > 0 {
+		idx := dto.CorrectIndices[0]
+		if idx >= 0 && idx < len(dto.Options) {
+			newCorrectAns = strings.TrimSpace(dto.Options[idx])
+		}
+	}
+	if nearDup, err := d.hasNearDuplicateLocked(categoryID, dto.Type, dto.Question, dto.Code, newCorrectAns); err == nil && nearDup {
 		return false, nil
 	}
 
